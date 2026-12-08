@@ -102,8 +102,19 @@ the data files as above.
 - A crash writes its call stack, with function names and source lines, to the
   log and to `darkengine-diagnostics.log` in the game folder (the Windows build
   script keeps the symbols, `thief-runner.pdb`, beside the executable).
-- `THIEF_RT_UPSCALER=fsr2` keeps AMD FSR2 when DLSS is available;
-  `THIEF_RT_RR=1` turns on DLSS Ray Reconstruction.
+- **Upscaling on Windows**: the panel's *Upscaler* row steps through Off,
+  NVIDIA DLSS (Quality, Balanced, Performance, Ultra Performance, Custom) and
+  AMD FSR 2 (the same modes); *Ray Reconstruction (DLSS)* has DLSS denoise as
+  it upscales, in place of the path tracer's own denoiser. DLSS needs an RTX
+  GPU and RTGL1 built with the DLSS SDK (`-Dlss`); without it the DLSS modes
+  fall back to FSR 2 and say so. DLSS uses the runtime's own model (DLSS 4's
+  transformer with the 310 runtime). From the environment:
+  `THIEF_RT_UPSCALER=fsr2` (or `dlss`), `THIEF_RT_RR=1`.
+- **The log**: the renderer's running notes (lights coming into and out of the
+  traced set, brightness changes, models leaving the scene, lamp glow
+  decisions) are off by default; `log_detail = 1` in `rt_settings.txt`,
+  `THIEF_RT_LOG_DETAIL=1`, or the performance log (`THIEF_RT_PERF=1`) turn
+  them on. On Windows each line written to the log can cost milliseconds.
 - The material maps are made from the game's textures the first time each one
   is seen and kept in `rt/mat_dev`; `rt/materials.txt` says what each texture
   family is made of (it is written with the defaults when missing).
