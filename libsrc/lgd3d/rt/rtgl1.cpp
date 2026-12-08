@@ -17,6 +17,12 @@
 //   * lgd3d's 2D draws after the main view, then the legacy 2D canvas (HUD,
 //     menus, text), composited over the path-traced image.
 //
+// Where its tuning came from: the comments name "Raze RT" and "Blood RT" --
+// the same RTGL1 renderer in the Raze engine (ray-traced Blood and Duke
+// Nukem 3D, https://github.com/loui1989/Raze, branch raze-rt-mac), whose
+// values (light reach, ReSTIR radius, eye adaptation, heat haze...) this one
+// started from. Nothing of Raze is needed to build or run it.
+//
 // Settings: Cmd+, (or F10) in game opens the ray tracing settings panel;
 // changes apply at once and are saved to rt_settings.txt in the user's
 // settings folder (SDL's pref path for "Dark Engine Restored": on macOS
@@ -25,7 +31,11 @@
 //   THIEF_RT=1            use the ray tracer (run.sh sets it)
 //   THIEF_RT_UPSCALE      0 off (render scale), 1 quality, 2 balanced,
 //                         3 performance (default), 4 ultra performance,
-//                         5 custom render scale  (MetalFX)
+//                         5 custom render scale  (MetalFX on macOS; DLSS
+//                         or FSR 2 on Windows)
+//   THIEF_RT_UPSCALER     Windows: dlss (default) or fsr2
+//   THIEF_RT_RR=1         Windows: DLSS Ray Reconstruction
+//   THIEF_RT_LOG_DETAIL=1 the renderer's running notes in the log (off by default)
 //   THIEF_RT_SCALE        render scale for modes 0 and 5 (0.25 .. 1)
 //   THIEF_RT_LIGHT        light brightness multiplier (default 1)
 //   THIEF_RT_SKY          sky brightness (default 1)
@@ -177,6 +187,9 @@ std::string g_rtDir;
 
 struct Settings {
    int upscale = 3;
+   bool logDetail = false;    // the renderer's running notes in the log (lights coming and going, models, ...); THIEF_RT_LOG_DETAIL=1
+   int upscaler = 0;          // Windows, Linux: 0 NVIDIA DLSS, 1 AMD FSR 2 (DLSS when it is there)
+   bool rayRecon = false;     // Windows, Linux: DLSS Ray Reconstruction in place of the path tracer's denoiser
    float light = 1.0f;
    float sky = 1.0f;
    float skySeen = 20.0f;     // the mission's own sky (the enhanced one) as seen, apart from its light
@@ -198,7 +211,7 @@ struct Settings {
    float crevice = 0.6f;      // joints and cracks darkened in the textures' colour
    int texDetail = 1;         // textures' (and their bump maps') sharpness: 0 sharpest, 1 balanced, 2 steady
    int water = 0;             // 0 translucent (as the game), 1 RTGL1 water, 2 opaque
-   int gi = 0;                // bounce light: 0 two bounces at half rate (as Blood RT),
+   int gi = 0;                // bounce light: 0 two bounces at half rate,
                               // 1 one bounce, 2 two bounces, 3 one bounce at half rate
    bool volumetric = true;    // haze lit by every light (the High preset's)
    bool thinSeeThrough = true;   // see-through models' faces thinned for the rays (thin_see_through)
@@ -232,10 +245,10 @@ struct Settings {
    float windowLight = 1.0f; // lit windows' own light (0 off)
    int candidates = 12;       // lights tried per pixel and per bounce (RTGL1: no rays, ALU only)
    int neighbours = 5;        // the lamps chosen by this many pixels round each one weighed again (ReSTIR's spatial reuse)
-   int evMin = 3;             // eye adaptation's darkest exposure (EV; Blood RT 5, RTGL1 0)
+   int evMin = 3;             // eye adaptation's darkest exposure (EV; RTGL1's own 0)
    int darkAdapt = 2;         // the eyes getting used to the dark: up to this many stops brighter (0 off)
    float contrast = 0.1f;     // the tonemapper's contrast (RTGL1's 0.1): more for a display whose blacks are grey (an LCD)
-   int response = 0;          // how fast lighting changes show: 0 calm (Blood RT), 1 quick, 2 instant
+   int response = 0;          // how fast lighting changes show: 0 smooth, 1 quick, 2 instant
    bool rtDetection = true;   // the light gem and the guards go by the ray-traced light
    bool bloom = true;         // the glow around bright light (~0.8 ms at 4K output)
    bool lightFade = true;     // lights entering or leaving the traced set fade
@@ -422,6 +435,9 @@ void load_settings()
    while (fscanf(f, " %63[a-z_] = %f", key, &value) == 2) {
       const std::string k = key;
       if (k == "upscale") g_cfg.upscale = std::clamp(int(value), 0, 5);
+      else if (k == "log_detail") g_cfg.logDetail = value != 0;
+      else if (k == "upscaler") g_cfg.upscaler = std::clamp(int(value), 0, 1);
+      else if (k == "ray_reconstruction") g_cfg.rayRecon = value != 0;
       else if (k == "scale") g_cfg.scale = std::clamp(value, 0.25f, 1.0f);
       else if (k == "fps") g_cfg.fps = value != 0;
       else if (k == "vsync") g_cfg.vsync = value != 0;
@@ -562,6 +578,7 @@ void save_settings()
    fprintf(f, "light_neighbours = %d\n", g_cfg.neighbours);
    fprintf(f, "reuse_models = %d\n", int(g_cfg.reuseModels));
    fprintf(f, "lava_glow = %.2f\neffects = %d\n", g_cfg.lavaGlow, int(g_cfg.effects));
+   fprintf(f, "upscaler = %d\nray_reconstruction = %d\nlog_detail = %d\n", g_cfg.upscaler, int(g_cfg.rayRecon), int(g_cfg.logDetail));
    // (for the launcher: the preset these settings are, 1 Low .. 4 Ultra, 0 Custom; not read back)
    fprintf(f, "quality_preset = %d\n", current_preset() + 1);
    fclose(f);
@@ -1812,6 +1829,14 @@ void print(const char *message, RgMessageSeverityFlags, void *)
       const char *end = strchr(m, ' ');
       g_gpuPasses.resolution.assign(m, end ? size_t(end - m) : strlen(m));
    }
+   // (said by the library every frame with no 3D view -- the menus, a
+   // loading screen: once is enough)
+   static bool s_saidNoCamera = false;
+   if (strstr(message, "No camera provided")) {
+      if (s_saidNoCamera)
+         return;
+      s_saidNoCamera = true;
+   }
    fprintf(stderr, "RTGL1: %s\n", message);
 }
 
@@ -1857,28 +1882,42 @@ uint32_t debug_show_env()
    return s_flags;
 }
 
-#if !defined(__APPLE__)
-// Windows and Linux: NVIDIA DLSS in place of AMD FSR2, when the library was
-// built with the DLSS SDK and the GPU runs it. THIEF_RT_UPSCALER=fsr2 keeps
-// FSR2; THIEF_RT_RR=1 has DLSS Ray Reconstruction denoise as it upscales.
-bool dlss_wanted()
+// Windows and Linux: whether the library has NVIDIA DLSS (an RTX GPU and the
+// DLSS runtime beside RTGL1) or AMD FSR 2, asked once each
+[[maybe_unused]] bool upscaler_available(RgRenderUpscaleTechnique technique)
 {
-   static int s_on = -1;
-   if (s_on < 0) {
-      const char *want = getenv("THIEF_RT_UPSCALER");
+   static int s_known[4] = {-1, -1, -1, -1};
+   int &known = s_known[int(technique) & 3];
+   if (known < 0) {
       const char *why = nullptr;
-      s_on = (!want || strcasecmp(want, "fsr2") != 0) && rt.rgUtilIsUpscaleTechniqueAvailable &&
-                   rt.rgUtilIsUpscaleTechniqueAvailable(RG_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS,
-                                                        RG_FRAME_GENERATION_MODE_OFF, &why)
-                ? 1 : 0;
-      if (s_on || !why)
-         fprintf(stderr, "RT: upscaler %s\n", s_on ? "NVIDIA DLSS" : "AMD FSR2");
-      else
-         fprintf(stderr, "RT: upscaler AMD FSR2 (DLSS: %s)\n", why);
+      known = rt.rgUtilIsUpscaleTechniqueAvailable &&
+                    rt.rgUtilIsUpscaleTechniqueAvailable(technique, RG_FRAME_GENERATION_MODE_OFF, &why)
+                 ? 1 : 0;
+      fprintf(stderr, "RT: %s %s%s%s\n",
+              technique == RG_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS ? "NVIDIA DLSS" : "AMD FSR 2",
+              known ? "available" : "not available", why ? ": " : "", why ? why : "");
    }
-   return s_on == 1;
+   return known == 1;
 }
+
+// the upscaler in use, as the panel and the performance log say it
+std::string upscale_name()
+{
+   static const char *kModes[] = {"Off", "Quality", "Balanced", "Performance", "Ultra Performance", "Custom"};
+   const int mode = std::clamp(g_cfg.upscale, 0, 5);
+   if (mode == 0)
+      return "Off";
+#if defined(__APPLE__)
+   return std::string("MetalFX ") + kModes[mode];
+#else
+   const bool dlss = g_cfg.upscaler == 0;
+   std::string name = std::string(dlss ? "DLSS " : "FSR 2 ") + kModes[mode];
+   if (g_active && !upscaler_available(dlss ? RG_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS
+                                            : RG_RENDER_UPSCALE_TECHNIQUE_AMD_FSR2))
+      name += dlss && upscaler_available(RG_RENDER_UPSCALE_TECHNIQUE_AMD_FSR2) ? " (not here: FSR 2)" : " (not available)";
+   return name;
 #endif
+}
 
 bool metalfx_denoiser_available()
 {
@@ -1919,7 +1958,11 @@ void start_frame()
    // the size asked for here is the largest; each frame's follows the GPU time.
    // Not with the MetalFX denoiser, which needs a fixed size.
    // (nor with frame generation: the interpolator is made for one size)
+#if defined(__APPLE__)
    const bool dyn = g_cfg.dynres > 0 && !mfxDenoiser && !frame_gen_on();
+#else
+   const bool dyn = false;   // (the Metal backend's alone)
+#endif
    {
       static int s_fps = -1;
       const int fps = dyn ? std::clamp(g_cfg.dynres, 20, 240) : 0;
@@ -1937,16 +1980,28 @@ void start_frame()
    }
    int maxW, maxH;
    render_size(maxW, maxH);
+#if !defined(__APPLE__)
+   if (metalfx) {
+      // Windows, Linux: NVIDIA DLSS (with Ray Reconstruction if asked: it
+      // denoises as it scales up, in place of the path tracer's denoiser) or
+      // AMD FSR 2, whichever is chosen and there; FSR 2 when DLSS isn't
+      const bool dlss = g_cfg.upscaler == 0 && upscaler_available(RG_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS);
+      resolution.upscaleTechnique = dlss ? RG_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS
+                                         : RG_RENDER_UPSCALE_TECHNIQUE_AMD_FSR2;
+      resolution.sharpenTechnique = dlss ? RG_RENDER_SHARPEN_TECHNIQUE_NONE : RG_RENDER_SHARPEN_TECHNIQUE_AMD_CAS;
+      if (g_cfg.upscale == 5) {
+         resolution.resolutionMode = RG_RENDER_RESOLUTION_MODE_CUSTOM;
+         resolution.customRenderSize = custom;
+      }
+      resolution.rayReconstruction = dlss && g_cfg.rayRecon ? 1 : 0;
+      resolution.dlssPreset = 0;     // (the DLSS runtime's own choice: DLSS 4's transformer model on a 310 runtime)
+      resolution.dlssRrPreset = 0;
+   } else
+#endif
    if (metalfx) {
       // on Metal the AMD FSR2 slot is the MetalFX temporal scaler
       resolution.upscaleTechnique = RG_RENDER_UPSCALE_TECHNIQUE_AMD_FSR2;
       resolution.sharpenTechnique = RG_RENDER_SHARPEN_TECHNIQUE_AMD_CAS;
-#if !defined(__APPLE__)
-      if (dlss_wanted()) {
-         resolution.upscaleTechnique = RG_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS;
-         resolution.rayReconstruction = env_float("THIEF_RT_RR", 0) != 0;
-      }
-#endif
       if (g_cfg.upscale == 5) {
          resolution.resolutionMode = RG_RENDER_RESOLUTION_MODE_CUSTOM;
          resolution.customRenderSize = custom;
@@ -2207,6 +2262,16 @@ constexpr float kKeepDistance = 60.0f;
 // of their shape (logs/thief.log), to find what makes models pop in and out.
 int g_modelLogLines = 0;
 constexpr int kModelLogMax = 400;
+// The renderer's running notes -- each light coming into and out of the traced
+// set, brightness changes, models leaving the scene, lamp glow decisions, the
+// light reach -- are for working on the renderer: off unless asked for
+// (log_detail = 1 in rt_settings.txt, THIEF_RT_LOG_DETAIL=1, or the performance
+// log on). They cost frame time where the log is slow to write (Windows).
+bool rt_log_detail()
+{
+   return g_cfg.logDetail || g_cfg.perfLog;
+}
+
 void log_model_change(uint32_t obj, const char *what, ...);
 
 std::unordered_map<uint32_t, CachedObject> g_objects;
@@ -3747,7 +3812,7 @@ void upload_objects()
 
 void log_model_change(uint32_t obj, const char *what, ...)
 {
-   if (g_modelLogLines >= kModelLogMax)
+   if (!rt_log_detail() || g_modelLogLines >= kModelLogMax)
       return;
    if (++g_modelLogLines == kModelLogMax) {
       fprintf(stderr, "RT: (no more model changes logged)\n");
@@ -4372,6 +4437,7 @@ void upload_world()
       static uint32_t s_lmFrame = 0;
       if (g_frameNumber - s_lmFrame >= 600 || s_lmFrame == 0) {
          s_lmFrame = g_frameNumber;
+         if (rt_log_detail())
          fprintf(stderr, "RT: the game's light on %d world pieces (without: %d no lightmap, %d %s, %d page not given, "
                  "%d no corners, %d glowing/water/self-lit); params 0x%08x, %zu pages\n",
                  lmStat[0], lmStat[1], lmStat[2], game_light_supported() ? "settings at 0" : "library without it",
@@ -4457,6 +4523,8 @@ bool Open(SDL_Window *window)
    g_PlayerShadowAlert = g_cfg.shadowAlert;
    wd_start();
    // the Metal backend's GPU timeline, every 2 seconds, in the log
+   if (env_float("THIEF_RT_LOG_DETAIL", 0) != 0)
+      g_cfg.logDetail = true;
    if (env_float("THIEF_RT_PERF", 0) != 0)
       g_cfg.perfLog = true;
    // the GPU's time per pass (in logs/thief.log every 2 s) with the
@@ -4464,6 +4532,10 @@ bool Open(SDL_Window *window)
    if (env_float("THIEF_RT_PROFILE", 0) != 0 || g_cfg.perfLog)
       setenv("RTGL1_METAL_PROFILE", "1", 1);
    g_cfg.upscale = std::clamp(int(env_float("THIEF_RT_UPSCALE", float(g_cfg.upscale))), 0, 5);
+   // THIEF_RT_UPSCALER: dlss (0) or fsr2 (1); THIEF_RT_RR=1: DLSS Ray Reconstruction
+   if (const char *u = getenv("THIEF_RT_UPSCALER"); u && *u)
+      g_cfg.upscaler = (strcasecmp(u, "fsr2") == 0 || strcasecmp(u, "fsr") == 0 || strcmp(u, "1") == 0) ? 1 : 0;
+   g_cfg.rayRecon = env_float("THIEF_RT_RR", g_cfg.rayRecon ? 1.0f : 0.0f) != 0;
    g_cfg.scale = std::clamp(env_float("THIEF_RT_SCALE", g_cfg.scale), 0.25f, 1.0f);
    g_cfg.light = env_float("THIEF_RT_LIGHT", g_cfg.light);
    g_cfg.sky = env_float("THIEF_RT_SKY", g_cfg.sky);
@@ -5395,26 +5467,15 @@ void render_size(int &w, int &h)
 #define RT_MOD_KEY SDL_KMOD_CTRL
 #define RT_MOD_NAME "Ctrl"
 #endif
-#if defined(__APPLE__)
-#define RT_UPSCALER_NAME "MetalFX "
-#else
-#define RT_UPSCALER_NAME ""   // DLSS or FSR2 (dlss_wanted)
-#endif
-const char *kUpscaleNames[] = {"Off",
-                               RT_UPSCALER_NAME "Quality",
-                               RT_UPSCALER_NAME "Balanced",
-                               RT_UPSCALER_NAME "Performance",
-                               RT_UPSCALER_NAME "Ultra Performance",
-                               RT_UPSCALER_NAME "Custom"};
 
 enum UiRow {
-   kRowPreset, kRowUpscale, kRowScale, kRowOutput, kRowDynres, kRowBounces, kRowReach, kRowLights, kRowLightFade, kRowCandidates, kRowNeighbours, kRowLightCull, kRowResponse, kRowFlicker, kRowVolumetric, kRowShafts, kRowFog, kRowFogLit, kRowFogQuality, kRowSmoke, kRowPlayerBody, kRowPlayerLegs, kRowShadowAlert, kRowTestMirror, kRowBloom, kRowVsync, kRowFrameCap,
+   kRowPreset, kRowUpscale, kRowRayRecon, kRowScale, kRowOutput, kRowDynres, kRowBounces, kRowReach, kRowLights, kRowLightFade, kRowCandidates, kRowNeighbours, kRowLightCull, kRowResponse, kRowFlicker, kRowVolumetric, kRowShafts, kRowFog, kRowFogLit, kRowFogQuality, kRowSmoke, kRowPlayerBody, kRowPlayerLegs, kRowShadowAlert, kRowTestMirror, kRowBloom, kRowVsync, kRowFrameCap,
    kRowFps, kRowDetection, kRowGemScale, kRowGemMatch, kRowGemEase, kRowLight, kRowExposure, kRowDarkAdapt, kRowContrast, kRowAmbient, kRowAmbientFollow, kRowShadowCool, kRowSkySeen, kRowSky, kRowMoon, kRowMoonDir, kRowMoonHeight, kRowSun, kRowSunHalf, kRowLightSize, kRowRough, kRowSmooth, kRowSteady, kRowReuseModels, kRowFixtures, kRowFixtureLight, kRowSmallLamps, kRowLightFix, kRowGlow, kRowFlameGlow, kRowLavaGlow, kRowEffects, kRowMaterials, kRowBump, kRowCrevice, kRowTexDetail, kRowParallax, kRowPolish, kRowWater, kRowUnderwater,
    kRowDebug, kRowThinSeeThrough, kRowFreeze, kRowTraceTest, kRowBackFaces, kRowReuse, kRowBlink, kRowPerf, kRowInspect, kRowSkipMission, kRowReset, kRowDev, kRowCount
 };
 
 const char *kRowLabels[kRowCount] = {
-   "Quality preset", "Upscaler", "Render resolution", "Output resolution", "Dynamic resolution", "Bounce light", "Light reach", "Lights traced",
+   "Quality preset", "Upscaler", "  Ray Reconstruction (DLSS)", "Render resolution", "Output resolution", "Dynamic resolution", "Bounce light", "Light reach", "Lights traced",
    "Lights coming into range", "Lights tried per pixel", "  Lights shared with neighbours", "Lights behind walls", "Light changes", "Light flicker",
    "God rays (volumetric)", "  God ray strength", "Mission fog", "  Fog lit by the lamps", "  Lit fog quality", "Smoke and steam", "Garrett's shadow and reflection", "  Garrett himself seen", "  Guards notice his shadow", "  Test mirror", "Bloom", "VSync", "Frame rate limit", "FPS counter", "Light gem and guards", "  Light gem brightness", "  Light gem falloff", "  Light gem response", "Light brightness", "Darkest exposure", "  Eyes adjust to the dark", "  Deep shadows (display)", "Ambient light", "  Follows the game's light", "  Shadow colour", "Sky brightness (as seen)", "Sky light (on the level)", "Moonlight", "  Moon direction", "  Moon height", "Sunlight (Thief 2 missions)", "  Its shadows",
    "Light size (soft shadows)", "Surface roughness", "Model shading", "Model faces", "  Still models drawn once", "Torches and lamps", "Lamp and torch light", "Lamp reach", "Lights in walls", "Lamp glow", "Flame glow", "Lava glow", "Effect lights (spells, crystals...)", "Materials", "Bumps", "Crevices", "Texture detail", "Parallax depth", "Polished reflections", "Water", "  Under water: brighter",
@@ -5424,7 +5485,7 @@ const char *kRowLabels[kRowCount] = {
 // The panel: the main settings, then "Developer settings" -- every other one,
 // the finer and the technical, shown when it is opened
 const int kMainRows[] = {
-   kRowPreset, kRowUpscale, kRowOutput, kRowDynres, kRowFrameCap, kRowVsync, kRowFps,
+   kRowPreset, kRowUpscale, kRowRayRecon, kRowOutput, kRowDynres, kRowFrameCap, kRowVsync, kRowFps,
    kRowLight, kRowAmbient, kRowExposure, kRowDarkAdapt, kRowContrast,
    kRowVolumetric, kRowFog, kRowBloom, kRowWater, kRowPlayerBody,
    kRowReset, kRowDev,
@@ -5440,6 +5501,13 @@ std::vector<int> visible_rows()
              !(g_shipping && r == kRowPerf))
             rows.push_back(r);
    }
+#if defined(__APPLE__)
+   // (DLSS's: not on a Mac)
+   rows.erase(std::remove(rows.begin(), rows.end(), int(kRowRayRecon)), rows.end());
+#else
+   // (the Metal backend's alone)
+   rows.erase(std::remove(rows.begin(), rows.end(), int(kRowDynres)), rows.end());
+#endif
    return rows;
 }
 
@@ -5457,7 +5525,11 @@ std::string row_value(int row)
       return p >= 0 ? kPresets[p].name : "Custom";
    }
    case kRowDev: return g_devRows ? "Hide" : "Show more ...";
-   case kRowUpscale: return kUpscaleNames[std::clamp(g_cfg.upscale, 0, 5)];
+   case kRowUpscale: return upscale_name();
+   case kRowRayRecon:
+      if (g_cfg.upscale == 0 || g_cfg.upscaler != 0)
+         return g_cfg.rayRecon ? "On (with DLSS only)" : "Off";
+      return g_cfg.rayRecon ? "On" : "Off";
    case kRowScale:
       render_size(w, h);
       if (g_cfg.upscale >= 1 && g_cfg.upscale <= 4)
@@ -5492,7 +5564,7 @@ std::string row_value(int row)
       snprintf(buf, sizeof(buf), "%d pixels round each%s", g_cfg.neighbours,
                g_cfg.neighbours >= 8 ? " (least noise, slowest)" : g_cfg.neighbours <= 3 ? " (fastest, more noise)" : "");
       return buf;
-   case kRowResponse: return g_cfg.response == 0 ? "As Blood RT" : g_cfg.response == 2 ? "Instant (noisier)" : "Quick";
+   case kRowResponse: return g_cfg.response == 0 ? "Smooth (steadier)" : g_cfg.response == 2 ? "Instant (noisier)" : "Quick";
    case kRowFlicker: return g_cfg.flicker == 1 ? "As the game" : g_cfg.flicker == 2 ? "Nearly steady" : "Smoothed";
    case kRowVolumetric:
       return g_cfg.volumetric ? "Every light (costly)" : g_cfg.moonShafts ? (sky_light_on() ? "Moonlight shafts (cheap)" : "Moonlight shafts (moon off)") : "Off";
@@ -5579,7 +5651,7 @@ std::string row_value(int row)
       snprintf(buf, sizeof(buf), "%.1f: darker shadows, for a display with grey blacks", g_cfg.contrast);
       return buf;
    case kRowExposure:
-      snprintf(buf, sizeof(buf), "EV %d%s", g_cfg.evMin, g_cfg.evMin == 5 ? " (Blood RT)" : g_cfg.evMin == 0 ? " (brightest)" : "");
+      snprintf(buf, sizeof(buf), "EV %d%s", g_cfg.evMin, g_cfg.evMin == 3 ? " (default)" : g_cfg.evMin == 0 ? " (brightest)" : g_cfg.evMin == 7 ? " (darkest)" : "");
       return buf;
    case kRowAmbientFollow:
       if (g_cfg.ambientFollow <= 0.0f) return "Off (even everywhere)";
@@ -5715,7 +5787,20 @@ void change_row(int row, int dir)
       break;
    }
    case kRowDev: g_devRows = !g_devRows; return;   // not saved
+#if defined(__APPLE__)
    case kRowUpscale: g_cfg.upscale = (g_cfg.upscale + dir + 6) % 6; break;
+#else
+   case kRowUpscale: {
+      // Off, DLSS Quality .. Custom, FSR 2 Quality .. Custom
+      int i = g_cfg.upscale == 0 ? 0 : 1 + std::clamp(g_cfg.upscaler, 0, 1) * 5 + g_cfg.upscale - 1;
+      i = (i + dir + 11) % 11;
+      g_cfg.upscale = i == 0 ? 0 : 1 + (i - 1) % 5;
+      if (i)
+         g_cfg.upscaler = (i - 1) / 5;
+      break;
+   }
+#endif
+   case kRowRayRecon: g_cfg.rayRecon = !g_cfg.rayRecon; break;
    case kRowScale: {
       if (g_cfg.upscale >= 1 && g_cfg.upscale <= 4) {
          // leave the preset for a custom scale starting where the preset was
@@ -6108,7 +6193,11 @@ void perf_frame(double t)
       static const char *kGi[] = {"2 half rate", "1", "2", "1 half rate"};
       fprintf(f, "[%7.1f s] camera (%.1f %.1f %.1f) m  traced %dx%d -> output %dx%d  %s%s  bounces %s  reach %d m  lights tried %d  bloom %d  vsync %d  limit %d fps%s%s\n",
               t - g_perf.start, cam.data[0], cam.data[1], cam.data[2], rw, rh, g_drawableW, g_drawableH,
-              kUpscaleNames[std::clamp(g_cfg.upscale, 0, 5)], g_cfg.dynres > 0 ? " (dynamic)" : "",
+#if defined(__APPLE__)
+              upscale_name().c_str(), g_cfg.dynres > 0 ? " (dynamic)" : "",
+#else
+              upscale_name().c_str(), "",
+#endif
               kGi[std::clamp(g_cfg.gi, 0, 3)], g_cfg.reach, g_cfg.candidates, int(g_cfg.bloom), int(g_vsync), g_cfg.frameCap,
               g_traceTest ? "  TRACING TEST: " : "", g_traceTest ? kTraceTestNames[std::clamp(g_traceTest, 0, 5)] : "");
       fprintf(f, "  %.1f fps  frame avg %.1f ms  median %.1f  95%% %.1f  worst %.1f\n", n / (t - g_perf.windowStart),
@@ -7900,6 +7989,7 @@ bool segment_blocked(const float a[3], const float b[3])
 extern "C" {
 
 int RenderRTActive(void) { return g_active ? 1 : 0; }
+int RenderRTLogDetail(void) { return g_active && rt_log_detail() ? 1 : 0; }
 
 // (with frame generation the limit is of the frames shown: half of them drawn)
 int RenderRTTakeSkipMission(void)
@@ -8965,6 +9055,7 @@ void RenderRTDrawWorld(int primitive, const sRenderBackendVertex *v, const float
    if (clearGlass && g_cfg.glow > 0.0f && allWhite && name && !sprite && !g_RenderRTShadowOnly) {
       static std::unordered_set<std::string> s_told;
       if (s_told.insert(name).second)
+         if (rt_log_detail())
          fprintf(stderr, "RT: lamp glow: %s (object %u) is see-through and partly clear: not made to glow\n",
                  name, unsigned(g_currentObject));
    }
@@ -8991,6 +9082,7 @@ void RenderRTDrawWorld(int primitive, const sRenderBackendVertex *v, const float
                {
                   static std::unordered_set<std::string> s_glowTold;
                   if (s_glowTold.insert(name).second)
+                     if (rt_log_detail())
                      fprintf(stderr, "RT: lamp glow: %s (object %u, %s, %.2f m across) glows by its light\n", name,
                              unsigned(g_currentObject),
                              (prim.flags & RG_MESH_PRIMITIVE_TRANSLUCENT) ? "see-through" : "solid",
@@ -10331,7 +10423,7 @@ void RenderRTLight(uint32_t id, const float pos[3], const float rgb[3], float ra
       static int s_lines = 0;
       static const auto s_start = std::chrono::steady_clock::now();
       auto it = s_last.find(id);
-      if (it != s_last.end() && std::fabs(it->second - peak) >= 1.0f && s_lines < 3000) {
+      if (rt_log_detail() && it != s_last.end() && std::fabs(it->second - peak) >= 1.0f && s_lines < 3000) {
          ++s_lines;
          fprintf(stderr, "RT: light %u brightness %.1f -> %.1f at %.2f s\n", id, it->second, peak,
                  std::chrono::duration<float>(std::chrono::steady_clock::now() - s_start).count());
@@ -10713,6 +10805,7 @@ void smooth_flicker()
    const double t = std::chrono::duration<double>(now.time_since_epoch()).count();
    if (t > s_logAt) {
       if (s_logAt > 0 && s_counted)
+         if (rt_log_detail())
          fprintf(stderr, "RT: lights changing brightness: %.1f%% of light-frames (flicker %d)\n",
                  100.0 * double(s_changing) / double(s_counted), g_cfg.flicker);
       s_logAt = t + 5.0;
@@ -11870,7 +11963,7 @@ void flush_lights()
                         dz = p.data[2] - cam.data[2];
             return std::sqrt(dx * dx + dy * dy + dz * dz);
          };
-         if (!s_prev.empty() && s_lines < 4000) {
+         if (rt_log_detail() && !s_prev.empty() && s_lines < 4000) {
             for (const PendingLight &L : g_pendingLights)
                if (!before.count(L.id) && s_lines++ < 4000)
                   fprintf(stderr, "RT: light %u joins the traced set, %.1f m away (frame %u)\n", L.id,
