@@ -1824,10 +1824,8 @@ static int portal_rt_lm_alloc(int w, int h, int *px, int *py)
    return portal_rt_lm_page;
 }
 
-#if defined(RGB_LIGHTING) && !defined(RGB_888)
-#define PORTAL_RT_LM_MAX 31
-#define PORTAL_RT_LM_GET(e, c) ((c) == 0 ? ((e) & 0x1f) : (c) == 1 ? (((e) >> 5) & 0x1f) : (((e) >> 10) & 0x1f))
-#elif defined(RGB_LIGHTING)
+#if defined(RGB_LIGHTING)
+/* (one RGB lightmap texel layout: LightmapEntry's four bytes) */
 #define PORTAL_RT_LM_MAX 255
 #define PORTAL_RT_LM_GET(e, c) ((e).A[c])
 #else
