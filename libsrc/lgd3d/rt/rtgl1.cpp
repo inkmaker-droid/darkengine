@@ -6486,7 +6486,12 @@ void draw_ui(bool scene)
       render_size(w, h);
       char line[128], line2[192];
       const char *fgTag = frame_gen_on() ? " drawn (x2 shown)" : "";
-      if (g_cfg.dynres > 0 && !frame_gen_on())
+#if defined(__APPLE__)
+      const bool dynShown = g_cfg.dynres > 0 && !frame_gen_on();
+#else
+      const bool dynShown = false;   // (the Metal backend's alone)
+#endif
+      if (dynShown)
          snprintf(line, sizeof(line), "%3.0f fps  %5.1f ms (worst %5.1f)  dynamic \x7f%dx%d",
                   g_ui.fps, g_ui.frameMs, g_ui.worstMs, g_drawableW, g_drawableH);
       else
