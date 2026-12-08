@@ -32,7 +32,12 @@ public:
       }
       m_sdlInitialized = true;
 
-      SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE |
+#if defined(__APPLE__)
+      const SDL_WindowFlags graphics = m_metal ? SDL_WINDOW_METAL : SDL_WINDOW_VULKAN;
+#else
+      const SDL_WindowFlags graphics = SDL_WINDOW_VULKAN;
+#endif
+      SDL_WindowFlags flags = graphics | SDL_WINDOW_RESIZABLE |
          SDL_WINDOW_HIGH_PIXEL_DENSITY;
 #ifndef __ANDROID__
       flags |= SDL_WINDOW_HIDDEN;
@@ -189,7 +194,10 @@ public:
       return m_window && (SDL_GetWindowFlags(m_window) & flag) != 0;
    }
 
+   void SetMetal(bool metal) { m_metal = metal; }
+
 private:
+   bool m_metal{};
    void UpdateRelativeMouse()
    {
       if (!m_window)
@@ -234,6 +242,7 @@ bool SDLDisplayOpenWindow(int width, int height, const char *title)
 { return DisplayWindow().Open(width, height, title); }
 
 void SDLDisplayCloseWindow(void) { DisplayWindow().Close(); }
+void SDLDisplayUseMetalWindow(bool metal) { DisplayWindow().SetMetal(metal); }
 SDL_Window *SDLDisplayGetWindow(void) { return DisplayWindow().Get(); }
 SDL_WindowID SDLDisplayGetWindowId(void) { return DisplayWindow().GetId(); }
 
